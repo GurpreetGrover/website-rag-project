@@ -6,6 +6,8 @@ from sentence_transformers import SentenceTransformer, CrossEncoder
 from transformers import AutoTokenizer
 import google.generativeai as genai
 from dotenv import load_dotenv
+import time
+from huggingface_hub import InferenceClient
 
 # Load environment variables from .env file
 load_dotenv()
@@ -20,13 +22,18 @@ class RAGService:
 
         # Models
         self.tokenizer = AutoTokenizer.from_pretrained('sentence-transformers/all-MiniLM-L6-v2')
-        self.embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+        # self.embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
         self.reranker_model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
         self.llm = genai.GenerativeModel("gemini-2.5-flash-preview-09-2025")
+
+        # Hugging Face Inference Client for Embeddings
+        self.embedding_model_name = "sentence-transformers/all-MiniLM-L6-v2"
+        self.embedding_client = InferenceClient(api_key=os.getenv("HUGGINGFACE_TOKEN"))
 
         # Pinecone Index
         self.index_name = index_name
         self.embedding_dim = 384
+        self._initialize_index()
         
 
     def _initialize_index(self):
@@ -55,17 +62,17 @@ class RAGService:
         return chunks
 
     def _embed_and_upsert(self, chunks: list[str], namespace: str):
-        """Embeds text chunks and upserts them into Pinecone under a specific namespace."""
-        self._initialize_index()
-        # # Clear any old data for this URL (namespace)
-        # self.index.delete(delete_all=True, namespace=namespace)
-
-        embeddings = self.embedding_model.encode(chunks, show_progress_bar=False)
+        """Embeds text chunks via HF Inference and upserts them into Pinecone."""
+        embeddings = self.embedding_client.feature_extraction(
+            chunks,
+            model=self.embedding_model_name
+        )
         vectors_to_upsert = []
         for chunk, embedding in zip(chunks, embeddings):
             vector_id = str(uuid.uuid4())
             metadata = {"text": chunk}
-            vectors_to_upsert.append((vector_id, embedding.tolist(), metadata))
+            vectors_to_upsert.append((vector_id, embedding, metadata)) # .tolist() is no longer needed
+        
         
         # Upsert in batches
         batch_size = 100
@@ -83,7 +90,6 @@ class RAGService:
         final_contexts = [doc for doc, score in reranked_results[:top_k]]
         return "\n\n---\n\n".join(final_contexts)
 
-
     def namespace_exists(self, namespace: str) -> bool:
         """Checks if a namespace exists in the Pinecone index."""
         try:
@@ -93,22 +99,69 @@ class RAGService:
             return False
 
     def process_and_embed_content(self, text_content: str, namespace: str):
-        """Chunks text, creates embeddings, and upserts them to a new namespace."""
-        print(f"Creating new namespace: {namespace}")
-        chunks = self._chunk_text(text_content)
-        self._embed_and_upsert(chunks, namespace=namespace)
-        print("Namespace creation and embedding complete.")
+            """
+            Chunks text, creates embeddings, upserts them to a new namespace, 
+            and polls until the vectors are indexed.
+            """
+            print(f"Processing content for namespace: {namespace}")
+            
+            # Get the vector count before upserting
+            try:
+                stats = self.index.describe_index_stats()
+                initial_vector_count = stats.namespaces.get(namespace, {}).get('vector_count', 0)
+            except Exception:
+                # If namespace doesn't exist yet, count is 0
+                initial_vector_count = 0
+            
+            print(f"Initial vector count for '{namespace}': {initial_vector_count}")
+
+            # Chunk, embed, and upsert the new content
+            chunks = self._chunk_text(text_content)
+            self._embed_and_upsert(chunks, namespace=namespace)
+            print(f"Upserted {len(chunks)} new vectors. Waiting for indexing...")
+
+            # Poll the index until the vector count is updated
+            expected_vector_count = initial_vector_count + len(chunks)
+            timeout_seconds = 120  # Set a reasonable timeout (e.g., 2 minutes)
+            start_time = time.time()
+
+            while time.time() - start_time < timeout_seconds:
+                try:
+                    current_stats = self.index.describe_index_stats()
+                    current_vector_count = current_stats.namespaces.get(namespace, {}).get('vector_count', 0)
+                    
+                    print(f"Polling... Current vector count: {current_vector_count}, Expected: {expected_vector_count}")
+                    
+                    if current_vector_count >= expected_vector_count:
+                        print("Indexing complete.")
+                        return  # Success, exit the function
+                    
+                    time.sleep(2)  # Wait for 2 seconds before the next check
+                except Exception as e:
+                    print(f"An error occurred while polling index stats: {e}")
+                    time.sleep(2)
+            
+            # If the loop finishes without the count matching, it has timed out
+            print(f"Warning: Timed out after {timeout_seconds} seconds waiting for vectors to be indexed.")
 
     def query_namespace(self, query: str, namespace: str) -> str:
+        # print(f"Querying existing namespace: {namespace}")
+
         """
         Performs search, reranking, and generates a final answer using an LLM.
         """
         print(f"Querying existing namespace: {namespace}")
 
-        # 1. Embed the user query and retrieve initial documents
-        query_embedding = self.embedding_model.encode(query).tolist()
+        # 1. Embed the user query via HF Inference and retrieve initial documents
+        # The client expects a list of texts and returns a list of embeddings.
+        query_embedding = self.embedding_client.feature_extraction(
+            [query], # Pass the query as a list
+            model=self.embedding_model_name
+            )[0] # Get the first (and only) embedding from the list
+        
         query_results = self.index.query(
             vector=query_embedding,
+            # ... (rest of the function is the same)
             top_k=10, # Retrieve more for reranking
             include_metadata=True,
             namespace=namespace
@@ -116,7 +169,7 @@ class RAGService:
         initial_docs = [item['metadata']['text'] for item in query_results.get('matches', [])]
 
         if not initial_docs:
-            return []
+            return "couldn't retreive any document from the index"
         
         # 2. Rerank and return the final top 10 chunks
         context_str = self._rerank_and_get_context(query, initial_docs, top_k=3) # Use fewer, more relevant docs for the LLM context
@@ -140,31 +193,3 @@ class RAGService:
         response = self.llm.generate_content(prompt_template)
         
         return response.text
-
-
-
-
-    # def process_query(self, text_content: str, query: str, namespace: str) -> list[str]:
-    #     """
-    #     Main method to process a query against text content.
-    #     It chunks, embeds, upserts, queries, and generates a response.
-    #     """
-    #     # 1. Chunk and embed the source text
-    #     chunks = self._chunk_text(text_content)
-    #     self._embed_and_upsert(chunks, namespace=namespace)
-
-    #     # 2. Embed the user query and retrieve initial documents
-    #     query_embedding = self.embedding_model.encode(query).tolist()
-    #     query_results = self.index.query(
-    #         vector=query_embedding,
-    #         top_k=10, # Retrieve more for reranking
-    #         include_metadata=True,
-    #         namespace=namespace
-    #     )
-    #     initial_docs = [item['metadata']['text'] for item in query_results['matches']]
-        
-    #     # 3. Rerank and generate the final prompt
-    #     context_str = self._rerank_and_get_context(query, initial_docs, top_k=10)
-        
-    #     # Simply return the top 10 relevant chunks as requested
-    #     return context_str.split("\n\n---\n\n")

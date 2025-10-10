@@ -68,7 +68,6 @@ async def search_website(request: SearchRequest):
             namespace=namespace
         )
         print("Search complete.")
-        
         return SearchResponse(
             answer=llm_answer,
             message="Search completed successfully."

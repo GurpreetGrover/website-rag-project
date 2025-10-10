@@ -10,3 +10,4 @@ pinecone[grpc]
 google-generativeai
 transformers
 torch
+huggingface-hub
