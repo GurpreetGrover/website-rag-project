@@ -2,12 +2,12 @@ import os
 import uuid
 from pinecone import ServerlessSpec
 from pinecone.grpc import PineconeGRPC as Pinecone
-from sentence_transformers import SentenceTransformer, CrossEncoder
 from transformers import AutoTokenizer
 import google.generativeai as genai
 from dotenv import load_dotenv
 import time
 from huggingface_hub import InferenceClient
+import cohere
 
 # Load environment variables from .env file
 load_dotenv()
@@ -22,13 +22,15 @@ class RAGService:
 
         # Models
         self.tokenizer = AutoTokenizer.from_pretrained('sentence-transformers/all-MiniLM-L6-v2')
-        # self.embedding_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
-        self.reranker_model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
         self.llm = genai.GenerativeModel("gemini-2.5-flash-preview-09-2025")
 
         # Hugging Face Inference Client for Embeddings
         self.embedding_model_name = "sentence-transformers/all-MiniLM-L6-v2"
         self.embedding_client = InferenceClient(api_key=os.getenv("HUGGINGFACE_TOKEN"))
+
+        # Cohere Reranker Model
+        self.reranker_client = cohere.ClientV2(os.getenv("COHERE_API_KEY"))
+        self.reranker_model_name = "rerank-v3.5"
 
         # Pinecone Index
         self.index_name = index_name
@@ -71,7 +73,7 @@ class RAGService:
         for chunk, embedding in zip(chunks, embeddings):
             vector_id = str(uuid.uuid4())
             metadata = {"text": chunk}
-            vectors_to_upsert.append((vector_id, embedding, metadata)) # .tolist() is no longer needed
+            vectors_to_upsert.append((vector_id, embedding, metadata))
         
         
         # Upsert in batches
@@ -82,13 +84,19 @@ class RAGService:
     
     def _rerank_and_get_context(self, query: str, documents: list[str], top_k: int = 3) -> str:
         """Reranks documents based on relevance to the query."""
-        pairs = [[query, doc] for doc in documents]
-        scores = self.reranker_model.predict(pairs)
+        reranked_results = self.reranker_client.rerank(
+            model=self.reranker_model_name,
+            query=query,
+            documents=documents,
+            top_n=top_k
+            )
         
-        reranked_results = sorted(zip(documents, scores), key=lambda x: x[1], reverse=True)
-        
-        final_contexts = [doc for doc, score in reranked_results[:top_k]]
+        final_docs_index = [doc.index for doc in (reranked_results.results)]
+        final_contexts = [documents[index] for index in final_docs_index]
+
         return "\n\n---\n\n".join(final_contexts)
+
+
 
     def namespace_exists(self, namespace: str) -> bool:
         """Checks if a namespace exists in the Pinecone index."""
@@ -152,7 +160,7 @@ class RAGService:
         """
         print(f"Querying existing namespace: {namespace}")
 
-        # 1. Embed the user query via HF Inference and retrieve initial documents
+        # Embed the user query via HF Inference and retrieve initial documents
         # The client expects a list of texts and returns a list of embeddings.
         query_embedding = self.embedding_client.feature_extraction(
             [query], # Pass the query as a list
@@ -161,8 +169,7 @@ class RAGService:
         
         query_results = self.index.query(
             vector=query_embedding,
-            # ... (rest of the function is the same)
-            top_k=10, # Retrieve more for reranking
+            top_k=5, # Retrieve more for reranking
             include_metadata=True,
             namespace=namespace
         )
@@ -171,10 +178,10 @@ class RAGService:
         if not initial_docs:
             return "couldn't retreive any document from the index"
         
-        # 2. Rerank and return the final top 10 chunks
+        # Rerank and return the final top 10 chunks
         context_str = self._rerank_and_get_context(query, initial_docs, top_k=3) # Use fewer, more relevant docs for the LLM context
 
-        # 3. Use a prompt template to generate a final answer
+        # Use a prompt template to generate a final answer
         prompt_template = f"""
         You are a helpful assistant that answers questions based on the provided context from a website.
         Answer the user's question using only the information given in the context below.

@@ -5,9 +5,9 @@ python-dotenv
 requests
 beautifulsoup4
 lxml
-sentence-transformers
 pinecone[grpc]
 google-generativeai
 transformers
 torch
 huggingface-hub
+cohere
