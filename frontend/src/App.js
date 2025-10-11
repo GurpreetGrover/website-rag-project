@@ -22,8 +22,10 @@ function App() {
     setAnswer('');
     setSearched(true);
 
+    const apiUrl = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+
     try {
-      const response = await axios.post('http://localhost:8000/search', {
+      const response = await axios.post(`${apiUrl}/search`, {
         url: url,
         query: query,
       });
