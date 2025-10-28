@@ -53,14 +53,44 @@ class RAGService:
         self.index = self.pc.Index(self.index_name)
 
     def _chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]:
-        """Splits text into chunks."""
-        tokens = self.tokenizer.encode(text, add_special_tokens=False)
+        """Splits text into chunks using offset mapping to preserve original formatting."""
+        # Tokenize the text and get the offset mapping
+        tokenization_output = self.tokenizer(
+            text,
+            add_special_tokens=False,
+            return_offsets_mapping=True
+        )
+        tokens = tokenization_output['input_ids']
+        offsets = tokenization_output['offset_mapping']
+
+        if not tokens:
+            return []
+
         chunks = []
         step = chunk_size - overlap
+
         for i in range(0, len(tokens), step):
-            chunk_tokens = tokens[i:i + chunk_size]
-            chunk_text = self.tokenizer.decode(chunk_tokens, skip_special_tokens=True)
+            chunk_end = i + chunk_size
+
+            # Ensure the chunk does not exceed the bounds of the token list
+            if chunk_end > len(tokens):
+                chunk_end = len(tokens)
+
+            # Get the tokens and their corresponding offsets for the current chunk
+            chunk_tokens = tokens[i:chunk_end]
+            chunk_offsets = offsets[i:chunk_end]
+
+            if not chunk_tokens:
+                continue
+
+            # Find the start and end character positions from the offsets
+            start_char = chunk_offsets[0][0]
+            end_char = chunk_offsets[-1][1]
+
+            # Slice the original text to create the chunk
+            chunk_text = text[start_char:end_char]
             chunks.append(chunk_text)
+
         return chunks
 
     def _embed_and_upsert(self, chunks: list[str], namespace: str):
