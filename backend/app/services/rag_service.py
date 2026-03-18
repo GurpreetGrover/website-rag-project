@@ -3,7 +3,7 @@ import uuid
 from pinecone import ServerlessSpec
 from pinecone.grpc import PineconeGRPC as Pinecone
 from transformers import AutoTokenizer
-import google.generativeai as genai
+from google import genai
 from dotenv import load_dotenv
 import time
 from huggingface_hub import InferenceClient
@@ -18,19 +18,19 @@ class RAGService:
     def __init__(self, index_name: str = "website-vectors"):
         # Configure APIs
         self.pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
-        genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+        self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
         # Models
         self.tokenizer = AutoTokenizer.from_pretrained('sentence-transformers/all-MiniLM-L6-v2')
-        self.llm = genai.GenerativeModel("gemini-2.5-flash-preview-09-2025")
+        self.llm = os.getenv("GEMINI_LLM")
 
         # Hugging Face Inference Client for Embeddings
-        self.embedding_model_name = "sentence-transformers/all-MiniLM-L6-v2"
+        self.embedding_model_name = os.getenv("HUGGINGFACE_EMBEDDER")
         self.embedding_client = InferenceClient(api_key=os.getenv("HUGGINGFACE_TOKEN"))
 
         # Cohere Reranker Model
         self.reranker_client = cohere.ClientV2(os.getenv("COHERE_API_KEY"))
-        self.reranker_model_name = "rerank-v3.5"
+        self.reranker_model_name = os.getenv("COHERE_RERANKER")
 
         # Pinecone Index
         self.index_name = index_name
@@ -197,6 +197,6 @@ class RAGService:
         """
 
         print("Generating final answer with LLM...")
-        response = self.llm.generate_content(prompt_template)
+        response = self.client.models.generate_content(model=self.llm, contents=prompt_template)
         
         return response.text

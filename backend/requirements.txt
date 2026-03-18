@@ -6,7 +6,7 @@ requests
 beautifulsoup4
 lxml
 pinecone[grpc]
-google-generativeai
+google-genai
 transformers
 torch
 huggingface-hub
