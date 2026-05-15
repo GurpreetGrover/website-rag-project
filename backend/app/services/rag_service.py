@@ -6,6 +6,7 @@ from transformers import AutoTokenizer
 from google import genai
 from dotenv import load_dotenv
 import time
+import numpy as np
 from huggingface_hub import InferenceClient
 import cohere
 
@@ -73,7 +74,9 @@ class RAGService:
         for chunk, embedding in zip(chunks, embeddings):
             vector_id = str(uuid.uuid4())
             metadata = {"text": chunk}
-            vectors_to_upsert.append((vector_id, embedding, metadata))
+            # Flatten any nested arrays and convert to standard floats
+            clean_embedding = np.array(embedding).flatten().tolist()
+            vectors_to_upsert.append((vector_id, clean_embedding, metadata))
         
         
         # Upsert in batches
@@ -162,11 +165,14 @@ class RAGService:
 
         # Embed the user query via HF Inference and retrieve initial documents
         # The client expects a list of texts and returns a list of embeddings.
-        query_embedding = self.embedding_client.feature_extraction(
+        query_raw_embedding = self.embedding_client.feature_extraction(
             [query], # Pass the query as a list
             model=self.embedding_model_name
-            )[0] # Get the first (and only) embedding from the list
+            )
         
+        # Flatten the nested array structure and convert to a standard Python list
+        query_embedding = np.array(query_raw_embedding).flatten().tolist()
+
         query_results = self.index.query(
             vector=query_embedding,
             top_k=5, # Retrieve more for reranking
